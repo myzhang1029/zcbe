@@ -24,6 +24,7 @@ Concepts:
 import argparse
 import asyncio
 import os
+import signal
 import sys
 import textwrap
 from typing import Any, NoReturn, Optional, Sequence, Union
@@ -193,6 +194,10 @@ async def invoke_builder(namespace: argparse.Namespace,
                     override_build_name=namespace.build_name,
                     override_prefix=namespace.prefix,
                     override_triplet=namespace.target_triplet)
+    if hasattr(signal, "SIGUSR1"):
+        def print_bus(signum: int, stack: object) -> None:
+            print("In progress:", *builder.get_in_progress())
+        signal.signal(signal.SIGUSR1, print_bus)
     await builder.resolve_global_deps()
     if namespace.show_unbuilt:
         return 2 if await builder.show_unbuilt() else 0

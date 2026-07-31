@@ -231,6 +231,14 @@ class Build:
         proj_path = self.get_proj_path(proj_name)
         return Project(proj_path, proj_name, self)
 
+    def get_in_progress(self) -> List[str]:
+        """Get a list of pending projects (either in progress or waiting).
+
+        Returns:
+            List of project names.
+        """
+        return [name for name, future in self._build_bus.items() if not future.done()]
+
     async def build_all(self) -> bool:
         """Build all projects in mapping toml."""
         mapping_toml = self._settings["mapping_toml_path"]
