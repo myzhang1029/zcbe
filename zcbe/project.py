@@ -29,8 +29,6 @@ from .env import expandvars as expand
 from .exceptions import BuildError, MappingTOMLError, ProjectTOMLError
 
 if TYPE_CHECKING:
-    # pylint false positive
-    # pylint: disable=cyclic-import
     from .build import Build  # pragma: no cover
 
 
@@ -146,14 +144,22 @@ class Project:
     async def _get_stdout(self) -> Optional[TextIO]:
         """Get stdout after expanding {n} to self._proj_name."""
         stdout = self._settings["stdout"]
+        if stdout is None:
+            return None
+        pth = Path(stdout.format(n=self._proj_name))
+        pth.parent.mkdir(exist_ok=True, parents=True)
         # pylint: disable=unspecified-encoding # Use platform-default
-        return open(stdout.format(n=self._proj_name), "a") if stdout else None
+        return pth.open("a")
 
     async def _get_stderr(self) -> Optional[TextIO]:
         """Get stderr after expanding {n} to self._proj_name."""
         stderr = self._settings["stderr"]
+        if stderr is None:
+            return None
+        pth = Path(stderr.format(n=self._proj_name))
+        pth.parent.mkdir(exist_ok=True, parents=True)
         # pylint: disable=unspecified-encoding # Use platform-default
-        return open(stderr.format(n=self._proj_name), "a") if stderr else None
+        return pth.open("a")
 
     async def build(self) -> None:
         """Solve dependencies and build the project."""
