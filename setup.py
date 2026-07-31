@@ -39,7 +39,7 @@ setup(
     ],
     python_requires='>=3.7',
     packages=["zcbe"],
-    install_requires=["toml"],
+    install_requires=["filelock", "toml"],
     extras_require={
         ":python_version<'3.8'": ["typing_extensions"]
     },

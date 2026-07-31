@@ -1,6 +1,6 @@
 # zcbe/project.py
 #
-# Copyright 2019-2025 Zhang Maiyun
+# Copyright 2019-2026 Zhang Maiyun
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@ from typing import (TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional,
                     TextIO)
 
 import toml
+import filelock
 
 from .env import expandvars as expand
 from .exceptions import BuildError, MappingTOMLError, ProjectTOMLError
@@ -57,6 +58,8 @@ class Project:
         self._dep_manager = builder.get_dep_manager()
         self._settings = builder.get_settings()
         self._parse_conf_toml()
+        lock_path = self._settings["locks_path"] / "projects" / proj_name
+        self._lock = filelock.AsyncFileLock(lock_path)
 
     def locate_conf_toml(self) -> Path:
         """Try to locate conf.toml.
@@ -117,30 +120,6 @@ class Project:
         self._depdict = cdict["deps"] if "deps" in cdict else {}
         self._envdict = cdict["env"] if "env" in cdict else {}
 
-    async def acquire_lock(self) -> None:
-        """Acquires project build lock."""
-        lockfile = self._proj_dir / "zcbe.lock"
-        while lockfile.exists():
-            self._warner.warn("lock-exists",
-                              f"Lock file {lockfile} exists")
-            await asyncio.sleep(10)
-        lockfile.touch()
-
-    async def release_lock(self) -> None:
-        """Releases project build lock."""
-        lockfile = self._proj_dir / "zcbe.lock"
-        if lockfile.exists():
-            lockfile.unlink()
-
-    @contextlib.asynccontextmanager
-    async def locked(self) -> AsyncGenerator[None, None]:
-        """With statement for build locks."""
-        await self.acquire_lock()
-        try:
-            yield
-        finally:
-            await self.release_lock()
-
     async def _get_stdout(self) -> Optional[TextIO]:
         """Get stdout after expanding {n} to self._proj_name."""
         stdout = self._settings["stdout"]
@@ -185,7 +164,7 @@ class Project:
                 print(f"Requirement already satisfied: {self._proj_name}")
                 return
             # Do not hold the lock while waiting for the semaphore
-            async with self.locked():
+            async with self._lock:
                 print(f"Entering project {self._proj_name}")
                 # START #3 TODO
                 buildsh = self.locate_conf_toml().parent / "build.sh"

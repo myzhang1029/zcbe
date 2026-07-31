@@ -128,6 +128,7 @@ class Build:
             "build_toml_path": build_dir_path / build_toml_filename,
             # Default value, can be overridden in build.toml
             "mapping_toml_path": build_dir_path / "mapping.toml",
+            "locks_path": build_dir_path / ".locks",
             "assume_yes": assume_yes,
         }
         self._build_bus: Dict[str, asyncio.Future[None]] = {}
@@ -189,6 +190,8 @@ class Build:
             assume_yes=self._settings["assume_yes"])
         if not self._settings["mapping_toml_path"].exists():
             raise MappingTOMLError("mapping toml not found")
+        if not self._settings["locks_path"].exists():
+            self._settings["locks_path"].mkdir()
 
     def _set_global_env(self) -> None:
         """Set global environment variables."""
