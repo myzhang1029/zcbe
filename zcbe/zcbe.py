@@ -164,6 +164,9 @@ def start() -> int:
     parser.add_argument("-n", "--dry-run", "--just-print", "--recon",
                         action="store_true",
                         help="Don't actually run any commands")
+    parser.add_argument("-d", "--debug", action="store_true",
+                        help="Keep build state on failure "
+                        "(skip automatic clean stage)")
     parser.add_argument("-u", "--show-unbuilt", action="store_true",
                         help="List unbuilt projects and exit")
     parser.add_argument("-y", "--yes", action="store_true",
@@ -186,6 +189,7 @@ async def invoke_builder(namespace: argparse.Namespace,
     # Create builder instance
     builder = Build(".", warner, if_rebuild=namespace.rebuild,
                     if_dryrun=namespace.dry_run,
+                    if_debug=namespace.debug,
                     build_toml_filename=namespace.file,
                     stdout=namespace.stdout_to,
                     stderr=namespace.stderr_to,

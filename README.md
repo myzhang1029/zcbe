@@ -110,6 +110,8 @@ optional arguments:
   -s, --silent          Silence make standard output(short for -o /dev/null)
   -n, --dry-run, --just-print, --recon
                         Don't actually run any commands
+  -d, --debug           Keep build state on failure (skip automatic clean
+                        stage)
   -u, --show-unbuilt    List unbuilt projects and exit
   -y, --yes             Assume yes for all questions
   -H ABOUT, --about ABOUT
@@ -158,3 +160,15 @@ Tables:
   Keys:
   - `build`: List of build-time dependencies. Optional.
   - `req`: List of dependencies on other projects. Optional.
+- `build`: optional. Configures how the project is built. If omitted,
+  `build.sh` is executed (equivalent to `preset = "buildsh"`).  
+  Keys:
+  - `preset`: Name of a built-in build preset (`"buildsh"`, `"autoconf"`, or
+    `"cmake"`). Optional.
+  - `stages`: Optional table of stage command lists executed via the shell.
+    Supported stages are `configure`, `make`, `install`, and `clean`. Build
+    stages run in the order `configure`, `make`, `install`, stopping
+    immediately if any command fails. If a build fails and `-d`/`--debug` is
+    not set, the `clean` stage runs automatically. When combined with a
+    preset (`"autoconf"` or `"cmake"`), entries in `build.stages` override the
+    corresponding preset stages.

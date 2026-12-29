@@ -17,3 +17,17 @@ req = [
 
 [env]
 POSIXLY_CORRECT = "1"
+
+# Optional build preset or custom stages (defaults to build.sh)
+# [build]
+# preset = "autoconf" # "cmake", "autoconf", or "buildsh"
+#
+# [build.stages]
+# configure = [
+#   "./autogen.sh",
+#   "./configure --host=\"$ZCHOST\" --prefix=\"$ZCPREF\"",
+# ]
+# make = ["make"]
+# install = ["make install"]
+# clean = ["make distclean"]
+

@@ -20,14 +20,15 @@ import asyncio
 import contextlib
 import os
 from pathlib import Path
-from typing import (TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional,
-                    TextIO)
+from typing import (TYPE_CHECKING, Any, Dict, List, Optional, TextIO,
+                    Tuple)
 
 import toml
 import filelock
 
 from .env import expandvars as expand
 from .exceptions import BuildError, MappingTOMLError, ProjectTOMLError
+from .stages import BUILD_STAGE_ORDER, CLEAN_STAGE, parse_build_config
 
 if TYPE_CHECKING:
     from .build import Build  # pragma: no cover
@@ -119,6 +120,10 @@ class Project:
                 f"Expected key `package.{err}' not found") from err
         self._depdict = cdict["deps"] if "deps" in cdict else {}
         self._envdict = cdict["env"] if "env" in cdict else {}
+        self._build_stages = parse_build_config(
+            cdict.get("build", {}),
+            conf_toml.parent / "build.sh",
+        )
 
     async def _get_stdout(self) -> Optional[TextIO]:
         """Get stdout after expanding {n} to self._proj_name."""
@@ -139,6 +144,65 @@ class Project:
         pth.parent.mkdir(exist_ok=True, parents=True)
         # pylint: disable=unspecified-encoding # Use platform-default
         return pth.open("a")
+
+    async def _run_command(
+            self,
+            cmd: str,
+            environ: Dict[str, str],
+            stdout: Optional[TextIO],
+            stderr: Optional[TextIO],
+    ) -> int:
+        """Run a single shell command inside the project directory."""
+        if self._settings["dryrun"]:
+            print(f"[{self._proj_name}] (dry-run) {cmd}")
+            return 0
+        process = await asyncio.create_subprocess_shell(
+            cmd,
+            stdout=stdout,
+            stderr=stderr,
+            env=environ,
+            cwd=self._proj_dir,
+        )
+        await process.wait()
+        return process.returncode if process.returncode is not None else 1
+
+    async def _run_build_stages(
+            self,
+            environ: Dict[str, str],
+            stdout: Optional[TextIO],
+            stderr: Optional[TextIO],
+    ) -> Tuple[int, Optional[str]]:
+        """Execute configured build stages sequentially, stopping on error."""
+        for stage in BUILD_STAGE_ORDER:
+            for cmd in self._build_stages.get(stage, []):
+                returncode = await self._run_command(
+                    cmd, environ, stdout, stderr
+                )
+                if returncode != 0:
+                    return returncode, cmd
+        return 0, None
+
+    async def _run_clean_stage(
+            self,
+            environ: Dict[str, str],
+            stdout: Optional[TextIO],
+            stderr: Optional[TextIO],
+    ) -> None:
+        """Run configured clean commands after a failed build."""
+        clean_cmds = self._build_stages.get(CLEAN_STAGE, [])
+        if not clean_cmds:
+            return
+        print(f"Running clean stage for project {self._proj_name}")
+        for cmd in clean_cmds:
+            returncode = await self._run_command(
+                cmd, environ, stdout, stderr
+            )
+            if returncode != 0:
+                print(
+                    f'Clean command "{cmd}" for project {self._proj_name} '
+                    f"exited with status {returncode}"
+                )
+                break
 
     async def build(self) -> None:
         """Solve dependencies and build the project."""
@@ -166,30 +230,32 @@ class Project:
             # Do not hold the lock while waiting for the semaphore
             async with self._lock:
                 print(f"Entering project {self._proj_name}")
-                # START #3 TODO
-                buildsh = self.locate_conf_toml().parent / "build.sh"
-                shpath = buildsh.as_posix()
-                os.chdir(self._proj_dir)
-                process = await asyncio.create_subprocess_exec(
-                    "sh" if not self._settings["dryrun"] else "true",
-                    "-e",
-                    shpath,
-                    stdout=await self._get_stdout(),
-                    stderr=await self._get_stderr(),
-                    env=environ,
-                )
-                # END #3 TODO
-                await process.wait()
+                with contextlib.ExitStack() as stack:
+                    stdout = await self._get_stdout()
+                    stderr = await self._get_stderr()
+                    if stdout is not None:
+                        stack.enter_context(stdout)
+                    if stderr is not None:
+                        stack.enter_context(stderr)
+                    returncode, failed_cmd = await self._run_build_stages(
+                        environ, stdout, stderr
+                    )
+                    if (returncode != 0
+                            and not self._settings["dryrun"]
+                            and not self._settings["debug"]):
+                        await self._run_clean_stage(environ, stdout, stderr)
                 print(f"Leaving project {self._proj_name} with status "
-                      f"{process.returncode}")
+                      f"{returncode}")
         if not self._settings["dryrun"]:
             # write recipe
-            self._dep_manager.add("req", self._proj_name, succeeded=bool(process.returncode == 0))
-        if process.returncode:
+            self._dep_manager.add(
+                "req", self._proj_name, succeeded=returncode == 0
+            )
+        if returncode:
             # Build failed
             # Lock is still released as no one is writing to that directory
             message = (
-                f'Command "sh -e {shpath}" returned non-zero exit status'
-                f" {process.returncode}."
+                f'Command "{failed_cmd}" returned non-zero exit status'
+                f" {returncode}."
             )
             raise BuildError(message)

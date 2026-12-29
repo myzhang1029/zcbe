@@ -58,6 +58,8 @@ class BuildSettings(TypedDict, total=False):
     rebuild: bool
     # Whether to dry run
     dryrun: bool
+    # Whether debug mode is enabled (skip automatic clean on failure)
+    debug: bool
     # Whether to assume yes for all questions
     assume_yes: bool
     # Stdout filenames
@@ -90,6 +92,7 @@ class Build:
         warner: ZCBE warner
         if_rebuild: whether to ignore recipe and force rebuild
         if_dryrun: whether to dry run
+        if_debug: whether to skip automatic clean stage on failure
         build_toml_filename: override build.toml's file name
         stdout: filename to redirect stdout into
         stderr: filename to redirect stderr into
@@ -108,6 +111,7 @@ class Build:
             *,
             if_rebuild: bool = False,
             if_dryrun: bool = False,
+            if_debug: bool = False,
             build_toml_filename: str = "build.toml",
             stdout: Optional[str] = None,
             stderr: Optional[str] = None,
@@ -122,6 +126,7 @@ class Build:
         self._settings: BuildSettings = {
             "rebuild": if_rebuild,
             "dryrun": if_dryrun,
+            "debug": if_debug,
             "stdout": stdout,
             "stderr": stderr,
             "build_dir": build_dir_path,
