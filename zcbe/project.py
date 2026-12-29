@@ -20,8 +20,7 @@ import asyncio
 import contextlib
 import os
 from pathlib import Path
-from typing import (TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional,
-                    TextIO)
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, TextIO, Tuple
 
 import toml
 import filelock
@@ -31,6 +30,60 @@ from .exceptions import BuildError, MappingTOMLError, ProjectTOMLError
 
 if TYPE_CHECKING:
     from .build import Build  # pragma: no cover
+
+
+_STAGES = ("configure", "make", "install")
+_PRESETS = {
+    "cmake": {
+        "configure": ['cmake -S . -B build -DCMAKE_INSTALL_PREFIX="$ZCPREF"'],
+        "make": ["cmake --build build"],
+        "install": ["cmake --install build"],
+        "clean": ["cmake --build build --target clean"],
+    },
+    "autoconf": {
+        "configure": ['./configure --host="$ZCHOST" --prefix="$ZCPREF"'],
+        "make": ["make"],
+        "install": ["make install"],
+        "clean": ["make distclean"],
+    },
+}
+
+
+def _build_commands(build: Any) -> Tuple[Optional[List[str]], List[str]]:
+    """Resolve conf.toml into ordered build and failure recovery commands."""
+    if not isinstance(build, dict):
+        raise ProjectTOMLError("build must be a table")
+    for key in build:
+        if key not in ("preset", "stages", "debug"):
+            raise ProjectTOMLError(f"Unknown build option: {key}")
+    debug = build.get("debug", False)
+    if not isinstance(debug, bool):
+        raise ProjectTOMLError("build.debug must be a boolean")
+    if "stages" in build:
+        if "preset" in build:
+            raise ProjectTOMLError("Use either build.preset or build.stages")
+        stages = build["stages"]
+    else:
+        preset = build.get("preset", "buildsh")
+        if preset == "buildsh":
+            return None, []
+        if not isinstance(preset, str) or preset not in _PRESETS:
+            raise ProjectTOMLError(f"Unknown build.preset: {preset}")
+        stages = _PRESETS[preset]
+
+    if not isinstance(stages, dict):
+        raise ProjectTOMLError("build.stages must be a table")
+    for name, commands in stages.items():
+        if name not in (*_STAGES, "clean"):
+            raise ProjectTOMLError(f"Unknown build stage: {name}")
+        if not isinstance(commands, list) or not all(
+                isinstance(cmd, str) and cmd.strip() for cmd in commands):
+            raise ProjectTOMLError(
+                f"build.stages.{name} must be an array of non-empty strings")
+    steps = [cmd for name in _STAGES for cmd in stages.get(name, [])]
+    if not steps:
+        raise ProjectTOMLError("build.stages needs at least one build command")
+    return steps, [] if debug else stages.get("clean", [])
 
 
 class Project:
@@ -119,26 +172,50 @@ class Project:
                 f"Expected key `package.{err}' not found") from err
         self._depdict = cdict["deps"] if "deps" in cdict else {}
         self._envdict = cdict["env"] if "env" in cdict else {}
+        self._commands, self._clean = _build_commands(cdict.get("build", {}))
+        self._script = (conf_toml.parent / "build.sh").as_posix()
 
-    async def _get_stdout(self) -> Optional[TextIO]:
-        """Get stdout after expanding {n} to self._proj_name."""
-        stdout = self._settings["stdout"]
-        if stdout is None:
+    def _open_log(self, stack: contextlib.ExitStack,
+                  filename: Optional[str]) -> Optional[TextIO]:
+        """Keep relative logs in the project without changing process cwd."""
+        if filename is None:
             return None
-        pth = Path(stdout.format(n=self._proj_name))
+        pth = self._proj_dir / filename.format(n=self._proj_name)
         pth.parent.mkdir(exist_ok=True, parents=True)
         # pylint: disable=unspecified-encoding # Use platform-default
-        return pth.open("a")
+        return stack.enter_context(pth.open("a"))
 
-    async def _get_stderr(self) -> Optional[TextIO]:
-        """Get stderr after expanding {n} to self._proj_name."""
-        stderr = self._settings["stderr"]
-        if stderr is None:
-            return None
-        pth = Path(stderr.format(n=self._proj_name))
-        pth.parent.mkdir(exist_ok=True, parents=True)
-        # pylint: disable=unspecified-encoding # Use platform-default
-        return pth.open("a")
+    async def _run_commands(self, environ: Dict[str, str]) -> Tuple[str, int]:
+        """Stop on failure and preserve its status even if cleanup fails."""
+        with contextlib.ExitStack() as stack:
+            stdout = self._open_log(stack, self._settings["stdout"])
+            stderr = self._open_log(stack, self._settings["stderr"])
+            if self._commands is None:
+                process = await asyncio.create_subprocess_exec(
+                    "sh", "-e", self._script, cwd=self._proj_dir, env=environ,
+                    stdout=stdout, stderr=stderr)
+                return f"sh -e {self._script}", await process.wait()
+
+            async def run(command: str) -> int:
+                if os.name == "nt":
+                    # Use the same POSIX shell syntax on Windows.
+                    process = await asyncio.create_subprocess_exec(
+                        "sh", "-c", command, cwd=self._proj_dir, env=environ,
+                        stdout=stdout, stderr=stderr)
+                else:
+                    process = await asyncio.create_subprocess_shell(
+                        command, cwd=self._proj_dir, env=environ,
+                        stdout=stdout, stderr=stderr)
+                return await process.wait()
+
+            for command in self._commands:
+                status = await run(command)
+                if status:
+                    for cleanup in self._clean:
+                        if await run(cleanup):
+                            break
+                    return command, status
+        return "", 0
 
     async def build(self) -> None:
         """Solve dependencies and build the project."""
@@ -165,31 +242,14 @@ class Project:
                 return
             # Do not hold the lock while waiting for the semaphore
             async with self._lock:
+                if self._settings["dryrun"]:
+                    return
                 print(f"Entering project {self._proj_name}")
-                # START #3 TODO
-                buildsh = self.locate_conf_toml().parent / "build.sh"
-                shpath = buildsh.as_posix()
-                os.chdir(self._proj_dir)
-                process = await asyncio.create_subprocess_exec(
-                    "sh" if not self._settings["dryrun"] else "true",
-                    "-e",
-                    shpath,
-                    stdout=await self._get_stdout(),
-                    stderr=await self._get_stderr(),
-                    env=environ,
-                )
-                # END #3 TODO
-                await process.wait()
+                command, status = await self._run_commands(environ)
+                self._dep_manager.add("req", self._proj_name,
+                                      succeeded=status == 0)
                 print(f"Leaving project {self._proj_name} with status "
-                      f"{process.returncode}")
-        if not self._settings["dryrun"]:
-            # write recipe
-            self._dep_manager.add("req", self._proj_name, succeeded=bool(process.returncode == 0))
-        if process.returncode:
-            # Build failed
-            # Lock is still released as no one is writing to that directory
-            message = (
-                f'Command "sh -e {shpath}" returned non-zero exit status'
-                f" {process.returncode}."
-            )
-            raise BuildError(message)
+                      f"{status}")
+        if status:
+            raise BuildError(
+                f'Command "{command}" returned non-zero exit status {status}.')

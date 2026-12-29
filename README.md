@@ -48,7 +48,8 @@ pip install zcbe
    - `zcbe/*.zcbe/conf.toml`: This file contains the information about a project.
      The dependencies are specified here. An example is also available at
      [`templates/conf.toml`](templates/conf.toml).
-   - `zcbe/*.zcbe/build.sh`: This is the build script.
+   - `zcbe/*.zcbe/build.sh`: The default build script. You can also specify
+     a preset or individual commands in `conf.toml` as described below.
 3. Start building!
    - To build a single project and its dependencies, run `zcbe <NAME>`.
    - To build everything, pass `-a`.
@@ -158,3 +159,38 @@ Tables:
   Keys:
   - `build`: List of build-time dependencies. Optional.
   - `req`: List of dependencies on other projects. Optional.
+- `build`: optional. Choose a `preset` or define `stages`.
+
+#### Build presets and stages
+
+Without a `[build]` table, ZCBE runs `sh -e build.sh` as before. To use a
+preset, add this to the project's `conf.toml`:
+
+```toml
+[build]
+preset = "cmake"
+```
+
+- `buildsh` explicitly selects the default script next to `conf.toml`.
+- `cmake` configures in `build/` with `CMAKE_INSTALL_PREFIX` set to `$ZCPREF`,
+  then runs `cmake --build build` and `cmake --install build`. Its cleanup
+  command is `cmake --build build --target clean`.
+- `autoconf` runs `./configure --host="$ZCHOST" --prefix="$ZCPREF"`, then
+  `make` and `make install`. Its cleanup command is `make distclean`.
+
+For a custom build, omit `preset` and list commands by stage:
+
+```toml
+[build.stages]
+configure = ["./autogen.sh", './configure --prefix="$ZCPREF"']
+make = ["make"]
+install = ["make install"]
+clean = ["make distclean"]
+```
+
+ZCBE runs `configure`, `make`, then `install`, skipping omitted stages.
+Each command starts in a fresh shell in the mapped project directory.
+The first nonzero exit stops the build. Only then does ZCBE run `clean`,
+if defined. A cleanup failure stops cleanup and preserves the original
+error. To keep a failed build for debugging, set `debug = true` in
+`[build]` before `[build.stages]` or alongside `preset`.
