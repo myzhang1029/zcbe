@@ -23,6 +23,8 @@ from os import PathLike
 from pathlib import Path
 from typing import Any, Dict
 
+from .exceptions import BuildError
+
 
 class DepManager:
     """Dependency Tracker.
@@ -30,15 +32,18 @@ class DepManager:
     Args:
         depfile_path: Path to the dependency tracking file
         assume_yes: Whether to assume yes for all questions
+        dryrun: Read existing records without prompting or saving answers
 
     Dependency types:
         req: things that need to be built
         build: build tools that should be present on the computer
     """
 
-    def __init__(self, depfile_path: PathLike[Any], assume_yes: bool = False):
+    def __init__(self, depfile_path: PathLike[Any], assume_yes: bool = False,
+                 *, dryrun: bool = False):
         self.depfile_path = depfile_path
-        if not Path(depfile_path).exists():
+        self._dryrun = dryrun
+        if not dryrun and not Path(depfile_path).exists():
             with open(depfile_path, "w", encoding="utf-8") as depfile:
                 json.dump({}, depfile)
         self._assume_yes = assume_yes
@@ -61,7 +66,10 @@ class DepManager:
         while True:
             print(f"Is {depname} installed on your system? [y/n] ", end="")
             sys.stdout.flush()
-            resp = await asyncio.get_event_loop().run_in_executor(None, sys.stdin.readline)
+            resp = await asyncio.get_running_loop().run_in_executor(
+                None, sys.stdin.readline)
+            if not resp:
+                raise BuildError(f"EOF while checking dependency {depname}")
             resp = resp.rstrip('\n').lower()
             if resp == "y":
                 return True
@@ -72,12 +80,14 @@ class DepManager:
 
     async def check(self, deptype: str, depname: str) -> bool:
         """Check if a dependency has been marked as "built"."""
+        if self._dryrun and not Path(self.depfile_path).exists():
+            return False
         with open(self.depfile_path, encoding="utf-8") as depfile:
             dep: Dict[str, Dict[str, bool]] = json.load(depfile)
         try:
             return dep[deptype][depname]
         except KeyError:
-            if deptype == "build" \
+            if deptype == "build" and not self._dryrun \
                     and (self._assume_yes or (await self.ask_build(depname))):
                 self.add("build", depname)
                 return True

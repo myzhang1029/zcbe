@@ -7,7 +7,9 @@ import tempfile
 from copy import deepcopy
 from pathlib import Path
 from typing import List
+from unittest.mock import Mock
 
+import pytest
 import toml
 
 import zcbe
@@ -144,6 +146,55 @@ def test_builddep_prompt(monkeypatch):
     with base_test_invocator(monkeypatch, stdin=stdin, buildspec=buildspec) \
             as (_, _, stderr):
         assert stderr.getvalue() == ""
+
+
+@pytest.mark.parametrize("global_dep", [False, True])
+def test_builddep_eof(monkeypatch, global_dep):
+    """Do not ask again when the input stream has closed."""
+    buildspec = deepcopy(BS_BASE)
+    if global_dep:
+        buildspec["build_toml"]["deps"] = {"build": ["make"]}
+    else:
+        buildspec["projects"][0]["conf_toml"]["deps"]["build"] = ["make"]
+    stdin = Mock()
+    stdin.readline.side_effect = ["", AssertionError("repeated read")]
+    with skel(buildspec) as root, monkeypatch.context() as ctx:
+        ctx.chdir(root)
+        stderr = io.StringIO()
+        ctx.setattr("sys.argv", ["zcbe", "pj"])
+        ctx.setattr("sys.stderr", stderr)
+        ctx.setattr("sys.stdin", stdin)
+        assert zcbe.start() == 1
+        stdin.readline.assert_called_once()
+        assert "EOF" in stderr.getvalue()
+        assert "make" in stderr.getvalue()
+
+
+def test_dry_run_does_not_confirm_tools(monkeypatch):
+    """Preview the same stages without prompting or persisting answers."""
+    buildspec = deepcopy(BS_BASE)
+    buildspec["build_toml"]["deps"] = {"build": ["cmake"]}
+    buildspec["projects"][0]["conf_toml"]["deps"]["build"] = ["make"]
+    with base_test_invocator(monkeypatch, args=["-n", "-y"],
+                             buildspec=buildspec) as (root, stdout, stderr):
+        assert stderr.getvalue() == ""
+        assert "(dry-run)" in stdout.getvalue()
+        assert not (root / "prefix").exists()
+        assert not (root / ".locks").exists()
+
+        # Both checks still have to run on a real build.
+        monkeypatch.setattr("sys.argv", ["zcbe", "pj"])
+        monkeypatch.setattr("sys.stdin", io.StringIO("y\ny\n"))
+        assert zcbe.start() == 0
+        assert "Is cmake installed" in stdout.getvalue()
+        assert "Is make installed" in stdout.getvalue()
+
+        recipe = root / "prefix/zcbe.recipe"
+        before = recipe.read_bytes()
+        monkeypatch.setattr("sys.argv", ["zcbe", "-n", "pj"])
+        assert zcbe.start() == 0
+        assert "Requirement already satisfied: pj" in stdout.getvalue()
+        assert recipe.read_bytes() == before
 
 
 def test_recipe(monkeypatch):

@@ -35,6 +35,11 @@ if TYPE_CHECKING:
     from .build import Build  # pragma: no cover
 
 
+def _display_command(cmd: Union[str, Path]) -> str:
+    """Use the same command description for previews and failures."""
+    return f"sh -e {cmd.as_posix()}" if isinstance(cmd, Path) else cmd
+
+
 class Project:
     """Represents a project (see concepts).
 
@@ -150,10 +155,6 @@ class Project:
             stderr: Optional[TextIO],
     ) -> None:
         """Run a script directly or a stage command in a POSIX shell."""
-        display = f"sh -e {cmd.as_posix()}" if isinstance(cmd, Path) else cmd
-        if self._settings["dryrun"]:
-            print(f"[{self._proj_name}] (dry-run) {display}")
-            return
         try:
             if isinstance(cmd, str) and sys.platform != "win32":
                 process = await asyncio.create_subprocess_shell(
@@ -173,8 +174,8 @@ class Project:
         returncode = await process.wait()
         if returncode:
             raise BuildError(
-                f'Command "{display}" returned non-zero exit status'
-                f" {returncode}."
+                f'Command "{_display_command(cmd)}" returned non-zero '
+                f"exit status {returncode}."
             )
 
     async def _run_clean_stage(
@@ -208,6 +209,10 @@ class Project:
                 await self._dep_manager.check("req", self._proj_name):
             print(f"Requirement already satisfied: {self._proj_name}")
             return
+        if self._settings["dryrun"]:
+            for _, cmd in self._build_config.commands():
+                print(f"[{self._proj_name}] (dry-run) {_display_command(cmd)}")
+            return
         # Make sure no two build processes run in the same project
         # and limit concurrent jobs
         async with self._builder.job_semaphore:
@@ -223,14 +228,11 @@ class Project:
     async def _build_locked(self, environ: Dict[str, str]) -> None:
         """Run stages, cleanup and recipe updates under the project lock."""
         print(f"Entering project {self._proj_name}")
-        dryrun = self._settings["dryrun"]
         config = self._build_config
         debug = self._settings["debug"] or config.debug
         with contextlib.ExitStack() as stack:
-            stdout = stderr = None
-            if not dryrun:
-                stdout = self._open_log(stack, self._settings["stdout"])
-                stderr = self._open_log(stack, self._settings["stderr"])
+            stdout = self._open_log(stack, self._settings["stdout"])
+            stderr = self._open_log(stack, self._settings["stderr"])
             for stage, cmd in config.commands():
                 try:
                     await self._run_command(cmd, environ, stdout, stderr)
@@ -241,6 +243,5 @@ class Project:
                     self._dep_manager.add("req", self._proj_name,
                                           succeeded=False)
                     raise
-        if not dryrun:
-            self._dep_manager.add("req", self._proj_name)
+        self._dep_manager.add("req", self._proj_name)
         print(f"Leaving project {self._proj_name} with status 0")

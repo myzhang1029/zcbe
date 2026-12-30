@@ -110,7 +110,8 @@ optional arguments:
   -a, --all             Build all projects in mapping.toml
   -s, --silent          Silence make standard output(short for -o /dev/null)
   -n, --dry-run, --just-print, --recon
-                        Don't actually run any commands
+                        Preview commands without running them or recording
+                        dependencies
   -d, --debug           Keep build state on failure (skip automatic clean
                         stage)
   -u, --show-unbuilt    List unbuilt projects and exit
