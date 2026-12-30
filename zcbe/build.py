@@ -72,6 +72,8 @@ class BuildSettings(TypedDict, total=False):
     build_toml_path: Path
     # Path() to mapping.toml
     mapping_toml_path: Path
+    # Directory holding the per-project build locks
+    locks_path: Path
     # Name of this build
     build_name: str
     # Prefix

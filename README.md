@@ -48,7 +48,8 @@ pip install zcbe
    - `zcbe/*.zcbe/conf.toml`: This file contains the information about a project.
      The dependencies are specified here. An example is also available at
      [`templates/conf.toml`](templates/conf.toml).
-   - `zcbe/*.zcbe/build.sh`: This is the build script.
+   - `zcbe/*.zcbe/build.sh`: The default build script. You can also configure
+     a build preset or custom stage commands in `conf.toml` (see below).
 3. Start building!
    - To build a single project and its dependencies, run `zcbe <NAME>`.
    - To build everything, pass `-a`.
@@ -75,7 +76,7 @@ The license is Apache-2.0.
 ```text
 usage: zcbe [-h] [-w] [-W WARNING] [-B] [-C CHDIR] [-o FILE] [-e FILE]
             [-f FILE] [-p PREFIX] [-t TARGET_TRIPLET] [-m BUILD_NAME]
-            [-j JOBS] [-a] [-s] [-n] [-u] [-y] [-H ABOUT]
+            [-j JOBS] [-a] [-s] [-n] [-d] [-u] [-y] [-H ABOUT]
             [PROJ ...]
 
 The Z Cross Build Environment
@@ -165,10 +166,43 @@ Tables:
   Keys:
   - `preset`: Name of a built-in build preset (`"buildsh"`, `"autoconf"`, or
     `"cmake"`). Optional.
+  - `debug`: Boolean (default `false`). When `true`, skips the automatic
+    `clean` stage on build failure for this project (equivalent to passing
+    `-d`/`--debug` on the CLI). Optional.
   - `stages`: Optional table of stage command lists executed via the shell.
     Supported stages are `configure`, `make`, `install`, and `clean`. Build
     stages run in the order `configure`, `make`, `install`, stopping
-    immediately if any command fails. If a build fails and `-d`/`--debug` is
-    not set, the `clean` stage runs automatically. When combined with a
-    preset (`"autoconf"` or `"cmake"`), entries in `build.stages` override the
-    corresponding preset stages.
+    immediately if any command fails. If a build fails and neither
+    `-d`/`--debug` nor `build.debug = true` is set, the `clean` stage runs
+    automatically (clean failures do not mask the original build error).
+    When combined with `"autoconf"` or `"cmake"`, entries in `build.stages`
+    override the corresponding preset stages.
+
+#### Build presets and stages
+
+To use a preset, add `[build]` to `conf.toml`:
+
+```toml
+[build]
+preset = "cmake"
+```
+
+- `buildsh`: runs `sh -e build.sh` next to `conf.toml` (default).
+- `cmake`: configures in `build/` with `-DCMAKE_INSTALL_PREFIX="$ZCPREF"`,
+  builds with `cmake --build build`, installs with `cmake --install build`,
+  and cleans with `cmake -E rm -rf build`.
+- `autoconf`: runs `./configure --host="$ZCHOST" --prefix="$ZCPREF"`,
+  `make`, `make install`, and cleans with `make distclean`.
+
+To define custom stages (or override individual stages of a preset):
+
+```toml
+[build]
+debug = false
+
+[build.stages]
+configure = ["./autogen.sh", './configure --host="$ZCHOST" --prefix="$ZCPREF"']
+make = ["make"]
+install = ["make install"]
+clean = ["make distclean"]
+```

@@ -21,6 +21,7 @@ POSIXLY_CORRECT = "1"
 # Optional build preset or custom stages (defaults to build.sh)
 # [build]
 # preset = "autoconf" # "cmake", "autoconf", or "buildsh"
+# debug = false # Set true to skip automatic clean stage on failure
 #
 # [build.stages]
 # configure = [

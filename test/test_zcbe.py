@@ -92,7 +92,9 @@ def base_test_invocator(monkeypatch, *, args: List[str] = [],
                         stdin: io.StringIO = None,
                         buildspec: dict = None):
     """Run zcbe with test buildspec."""
-    with skel(buildspec) as skeleton:
+    with skel(buildspec) as skeleton, monkeypatch.context() as cwd:
+        # Restore the working directory before removing the temporary build.
+        cwd.chdir(skeleton)
         stdout = io.StringIO()
         stderr = io.StringIO()
         monkeypatch.setattr(
@@ -135,7 +137,7 @@ def test_env(monkeypatch):
 
 def test_builddep_prompt(monkeypatch):
     """Test for build dependency prompt."""
-    stdin = io.StringIO("y\nt\nn\n\n")
+    stdin = io.StringIO("y\nt\nn\n\ny\n")
     buildspec = deepcopy(BS_BASE)
     buildspec["projects"][0]["conf_toml"]["deps"]["build"].append("bud0")
     buildspec["projects"][1]["conf_toml"]["deps"]["build"].append("bud1")
@@ -152,5 +154,4 @@ def test_recipe(monkeypatch):
     with base_test_invocator(monkeypatch, buildspec=buildspec, args=["-s"]) \
             as (skeleton, _, _):
         recipe = json.load((skeleton/"prefix/zcbe.recipe").open())
-        # No pj2 but has pj
-        assert recipe["req"] == {"pj": True}
+        assert recipe["req"] == {"pj": True, "pj2": False}

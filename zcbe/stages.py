@@ -16,15 +16,15 @@
 
 """Build script presets and stage configuration for ZCBE."""
 
-import shlex
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from .exceptions import ProjectTOMLError
 
 BUILD_STAGE_ORDER: Tuple[str, ...] = ("configure", "make", "install")
 CLEAN_STAGE: str = "clean"
 VALID_STAGES: Tuple[str, ...] = BUILD_STAGE_ORDER + (CLEAN_STAGE,)
+VALID_BUILD_KEYS = frozenset({"preset", "stages", "debug"})
 
 PRESETS: Mapping[str, Mapping[str, Tuple[str, ...]]] = {
     "autoconf": {
@@ -39,9 +39,17 @@ PRESETS: Mapping[str, Mapping[str, Tuple[str, ...]]] = {
         ),
         "make": ("cmake --build build",),
         "install": ("cmake --install build",),
-        "clean": ("rm -rf build",),
+        "clean": ("cmake -E rm -rf build",),
     },
 }
+
+
+class BuildConfig(NamedTuple):
+    """Resolved build configuration for a project."""
+
+    stages: Dict[str, List[str]]
+    build_sh: Optional[Path] = None
+    debug: bool = False
 
 
 def _validate_stages(raw_stages: Any) -> Dict[str, List[str]]:
@@ -56,24 +64,29 @@ def _validate_stages(raw_stages: Any) -> Dict[str, List[str]]:
                 f"Expected one of: {', '.join(VALID_STAGES)}"
             )
         if not isinstance(commands, list) or not all(
-                isinstance(cmd, str) for cmd in commands):
+                isinstance(cmd, str) and cmd.strip() for cmd in commands):
             raise ProjectTOMLError(
-                f"`build.stages.{stage}' must be a list of command strings"
+                f"`build.stages.{stage}' must be a list of "
+                "non-empty command strings"
             )
         parsed[stage] = list(commands)
     return parsed
 
 
-def _buildsh_command(build_sh_path: Path) -> str:
-    """Construct the shell command to invoke build.sh."""
-    return f"sh -e {shlex.quote(build_sh_path.as_posix())}"
+def _ensure_has_build_commands(stages: Mapping[str, List[str]]) -> None:
+    """Ensure at least one build stage contains a command."""
+    if not any(stages.get(stage) for stage in BUILD_STAGE_ORDER):
+        raise ProjectTOMLError(
+            "No build commands configured in `build.stages'"
+        )
 
 
 def _resolve_preset(
         preset: str,
         custom_stages: Dict[str, List[str]],
         build_sh_path: Path,
-) -> Dict[str, List[str]]:
+        debug: bool,
+) -> BuildConfig:
     """Resolve a named preset and apply any stage overrides."""
     if preset == "buildsh":
         conflicting = [s for s in BUILD_STAGE_ORDER if s in custom_stages]
@@ -82,12 +95,10 @@ def _resolve_preset(
                 'Cannot combine preset "buildsh" with custom build stages: '
                 f"{', '.join(conflicting)}"
             )
-        resolved: Dict[str, List[str]] = {
-            "make": [_buildsh_command(build_sh_path)],
-        }
+        stages: Dict[str, List[str]] = {}
         if CLEAN_STAGE in custom_stages:
-            resolved[CLEAN_STAGE] = list(custom_stages[CLEAN_STAGE])
-        return resolved
+            stages[CLEAN_STAGE] = list(custom_stages[CLEAN_STAGE])
+        return BuildConfig(stages=stages, build_sh=build_sh_path, debug=debug)
 
     if preset not in PRESETS:
         valid = ", ".join(sorted(["buildsh", *PRESETS]))
@@ -99,21 +110,23 @@ def _resolve_preset(
         stage: list(cmds) for stage, cmds in PRESETS[preset].items()
     }
     resolved.update(custom_stages)
-    return resolved
+    _ensure_has_build_commands(resolved)
+    return BuildConfig(stages=resolved, debug=debug)
 
 
 def parse_build_config(
         build_cfg: Any,
         build_sh_path: Path,
-) -> Dict[str, List[str]]:
-    """Resolve `[build]` configuration into ordered stage command lists.
+) -> BuildConfig:
+    """Resolve `[build]` configuration into a `BuildConfig`.
 
     Args:
         build_cfg: Raw `[build]` table parsed from `conf.toml` (or `{}`)
         build_sh_path: Path to the project's `build.sh` script
 
     Returns:
-        Mapping from stage name to list of shell commands.
+        Resolved `BuildConfig` with stage commands, optional `build.sh` path,
+        and per-project debug flag.
 
     Raises:
         ProjectTOMLError: If the `[build]` section is malformed.
@@ -121,10 +134,14 @@ def parse_build_config(
     if not isinstance(build_cfg, dict):
         raise ProjectTOMLError("`build' section must be a table")
 
-    unknown_keys = set(build_cfg) - {"preset", "stages"}
+    unknown_keys = set(build_cfg) - VALID_BUILD_KEYS
     if unknown_keys:
         bad = ", ".join(sorted(unknown_keys))
         raise ProjectTOMLError(f"Unexpected key(s) in `build': {bad}")
+
+    debug = build_cfg.get("debug", False)
+    if not isinstance(debug, bool):
+        raise ProjectTOMLError("`build.debug' must be a boolean")
 
     preset: Optional[Any] = build_cfg.get("preset")
     if preset is not None and not isinstance(preset, str):
@@ -139,10 +156,7 @@ def parse_build_config(
         preset = "buildsh"
 
     if preset is not None:
-        return _resolve_preset(preset, custom_stages, build_sh_path)
+        return _resolve_preset(preset, custom_stages, build_sh_path, debug)
 
-    if not any(custom_stages.get(stage) for stage in BUILD_STAGE_ORDER):
-        raise ProjectTOMLError(
-            "No build commands configured in `build.stages'"
-        )
-    return custom_stages
+    _ensure_has_build_commands(custom_stages)
+    return BuildConfig(stages=custom_stages, debug=debug)

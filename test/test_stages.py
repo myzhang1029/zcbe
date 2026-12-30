@@ -7,6 +7,8 @@ import stat
 from copy import deepcopy
 from pathlib import Path
 
+import pytest
+
 import zcbe
 
 from .test_zcbe import BS_BASE, base_test_invocator, skel
@@ -92,6 +94,26 @@ def test_debug_flag_skips_clean_stage(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("debug", [False, True])
+def test_build_toml_debug_option(monkeypatch, debug):
+    """Per-project [build] debug option controls clean stage on failure."""
+    buildspec = deepcopy(BS_BASE)
+    buildspec["projects"][0]["conf_toml"]["build"] = {
+        "debug": debug,
+        "stages": {
+            "make": ["echo building >> log.txt", "exit 4"],
+            "clean": ["echo cleaned >> log.txt"],
+        },
+    }
+    with base_test_invocator(monkeypatch, buildspec=buildspec, args=["-s"]) \
+            as (skeleton, _, stderr):
+        assert 'Command "exit 4" returned non-zero exit status 4.' in (
+            stderr.getvalue()
+        )
+        expected = "building\n" if debug else "building\ncleaned\n"
+        assert (skeleton / "log.txt").read_text(encoding="utf-8") == expected
+
+
 def test_clean_failure_preserves_original_build_error(monkeypatch):
     """A failing clean command stops clean but keeps original BuildError."""
     buildspec = deepcopy(BS_BASE)
@@ -140,23 +162,42 @@ def test_explicit_buildsh_preset_and_clean(monkeypatch):
         assert "returned non-zero exit status 5." in stderr.getvalue()
 
 
-def test_autoconf_preset(monkeypatch):
-    """preset='autoconf' runs ./configure, make, make install."""
+def test_build_debug_only_defaults_to_buildsh(monkeypatch):
+    """[build] with only debug=true still defaults to running build.sh."""
     buildspec = deepcopy(BS_BASE)
+    buildspec["projects"][0]["conf_toml"]["build"] = {"debug": True}
+    buildspec["projects"][0]["build_sh"] = (
+        "#!/bin/sh\necho default_sh > sh.out\n"
+    )
+    with base_test_invocator(monkeypatch, buildspec=buildspec, args=["-s"]) \
+            as (skeleton, _, stderr):
+        assert stderr.getvalue() == ""
+        assert (skeleton / "sh.out").read_text(encoding="utf-8") == (
+            "default_sh\n"
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX executable scripts")
+def test_autoconf_preset_with_spaces_in_prefix(monkeypatch):
+    """preset='autoconf' quotes $ZCPREF/$ZCHOST properly even with spaces."""
+    buildspec = deepcopy(BS_BASE)
+    buildspec["build_toml"]["info"]["prefix"] = "local prefix"
     buildspec["projects"][0]["conf_toml"]["build"] = {"preset": "autoconf"}
-    with skel(buildspec) as skeleton:
+    with skel(buildspec) as skeleton, monkeypatch.context() as cwd:
+        cwd.chdir(skeleton)
         fake_bin = skeleton / "fakebin"
         fake_bin.mkdir()
         _make_executable(
             skeleton / "configure",
-            "#!/bin/sh\necho \"configure $*\" >> \"$ZCTOP/auto.log\"\n",
+            "#!/bin/sh\necho \"configure ($#) $*\" >> \"$ZCTOP/auto.log\"\n",
         )
         _make_executable(
             fake_bin / "make",
-            "#!/bin/sh\necho \"make $*\" >> \"$ZCTOP/auto.log\"\n",
+            "#!/bin/sh\necho \"make ($#) $*\" >> \"$ZCTOP/auto.log\"\n",
         )
         monkeypatch.setenv(
-            "PATH", f"{fake_bin.as_posix()}:{os.environ.get('PATH', '')}"
+            "PATH",
+            f"{fake_bin.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
         )
 
         stdout = io.StringIO()
@@ -169,34 +210,40 @@ def test_autoconf_preset(monkeypatch):
         monkeypatch.setattr("sys.stderr", stderr)
         assert zcbe.start() == 0
         assert stderr.getvalue() == ""
-        prefix = (skeleton / "prefix").resolve().as_posix()
+        prefix = (skeleton / "local prefix").resolve().as_posix()
         assert (skeleton / "auto.log").read_text(encoding="utf-8") == (
-            f"configure --host=i486-linux-gnu --prefix={prefix}\n"
-            "make \n"
-            "make install\n"
+            f"configure (2) --host=i486-linux-gnu --prefix={prefix}\n"
+            "make (0) \n"
+            "make (1) install\n"
         )
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Uses POSIX executable scripts")
 def test_cmake_preset_success_and_clean_on_failure(monkeypatch):
     """preset='cmake' configures, builds, installs, and cleans on failure."""
     buildspec = deepcopy(BS_BASE)
+    buildspec["build_toml"]["info"]["prefix"] = "local prefix"
     buildspec["projects"][0]["conf_toml"]["build"] = {"preset": "cmake"}
     buildspec["projects"][1]["conf_toml"]["build"] = {"preset": "cmake"}
-    with skel(buildspec) as skeleton:
+    with skel(buildspec) as skeleton, monkeypatch.context() as cwd:
+        cwd.chdir(skeleton)
         fake_bin = skeleton / "fakebin"
         fake_bin.mkdir()
         _make_executable(
             fake_bin / "cmake",
             (
                 "#!/bin/sh\n"
-                "echo \"cmake $*\" >> \"$ZCTOP/cmake.log\"\n"
+                "echo \"cmake ($#) $*\" >> \"$ZCTOP/cmake.log\"\n"
                 "if [ \"$1\" = \"-S\" ]; then mkdir -p build; fi\n"
+                "if [ \"$1\" = \"-E\" ] && [ \"$2\" = \"rm\" ]; "
+                "then rm -rf \"$4\"; fi\n"
                 "if [ \"$FAIL_BUILD\" = \"1\" ] && [ \"$1\" = \"--build\" ]; "
                 "then exit 2; fi\n"
             ),
         )
         monkeypatch.setenv(
-            "PATH", f"{fake_bin.as_posix()}:{os.environ.get('PATH', '')}"
+            "PATH",
+            f"{fake_bin.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}",
         )
 
         stdout = io.StringIO()
@@ -209,11 +256,11 @@ def test_cmake_preset_success_and_clean_on_failure(monkeypatch):
         monkeypatch.setattr("sys.stderr", stderr)
         assert zcbe.start() == 0
         assert stderr.getvalue() == ""
-        prefix = (skeleton / "prefix").resolve().as_posix()
+        prefix = (skeleton / "local prefix").resolve().as_posix()
         assert (skeleton / "cmake.log").read_text(encoding="utf-8") == (
-            f"cmake -S . -B build -DCMAKE_INSTALL_PREFIX={prefix}\n"
-            "cmake --build build\n"
-            "cmake --install build\n"
+            f"cmake (5) -S . -B build -DCMAKE_INSTALL_PREFIX={prefix}\n"
+            "cmake (2) --build build\n"
+            "cmake (2) --install build\n"
         )
         assert (skeleton / "build").is_dir()
 
@@ -227,6 +274,9 @@ def test_cmake_preset_success_and_clean_on_failure(monkeypatch):
         assert zcbe.start() == 1
         assert "cmake --build build" in stderr2.getvalue()
         assert not (skeleton / "build").exists()
+        assert "cmake (4) -E rm -rf build" in (
+            skeleton / "cmake.log"
+        ).read_text(encoding="utf-8")
 
 
 def test_preset_with_stage_override(monkeypatch):
@@ -257,12 +307,15 @@ def test_stages_env_shell_and_dryrun(monkeypatch):
             "make": ["echo \"$GREETING $ZCHOST\" | tr a-z A-Z > out.txt"],
         }
     }
-    # First dry-run should not execute command
-    with base_test_invocator(monkeypatch, buildspec=buildspec, args=["-n"]) \
-            as (skeleton, stdout, stderr):
+    # First dry-run should not execute commands or create log files
+    with base_test_invocator(
+        monkeypatch, buildspec=buildspec, args=["-n", "-o", "dry/{n}.log"]
+    ) as (skeleton, stdout, stderr):
         assert stderr.getvalue() == ""
         assert not (skeleton / "out.txt").exists()
+        assert not (skeleton / "dry").exists()
         assert "(dry-run)" in stdout.getvalue()
+        assert "sh -e" in stdout.getvalue()
 
     # Real run executes shell pipeline with expanded env
     with base_test_invocator(monkeypatch, buildspec=buildspec, args=["-s"]) \
@@ -285,7 +338,8 @@ def test_concurrent_stages_isolated_cwd(monkeypatch):
     buildspec["projects"][1]["conf_toml"]["build"] = {
         "stages": {"make": ["pwd > here.txt"]}
     }
-    with skel(buildspec) as skeleton:
+    with skel(buildspec) as skeleton, monkeypatch.context() as cwd:
+        cwd.chdir(skeleton)
         (skeleton / "dir_a").mkdir()
         (skeleton / "dir_b").mkdir()
 
@@ -300,6 +354,7 @@ def test_concurrent_stages_isolated_cwd(monkeypatch):
         monkeypatch.setattr("sys.stderr", stderr)
         assert zcbe.start() == 0
         assert stderr.getvalue() == ""
+        assert Path.cwd().resolve() == skeleton.resolve()
         assert Path(
             (skeleton / "dir_a/here.txt").read_text(encoding="utf-8").strip()
         ).resolve() == (skeleton / "dir_a").resolve()
@@ -308,29 +363,87 @@ def test_concurrent_stages_isolated_cwd(monkeypatch):
         ).resolve() == (skeleton / "dir_b").resolve()
 
 
-def test_stages_stdout_stderr_redirection_and_no_clean(monkeypatch):
-    """Stdout/stderr logs capture all stages and failure without clean."""
+def test_relative_logs_in_mapped_subdir_and_no_clean(monkeypatch):
+    """Relative -o/-e logs resolve inside the mapped project directory."""
     buildspec = deepcopy(BS_BASE)
+    buildspec["mapping_toml"] = {
+        "mapping": {"pj": "source dir", "pj2": "source dir"}
+    }
     buildspec["projects"][0]["conf_toml"]["build"] = {
         "stages": {
             "configure": ["echo cfg_out", "echo cfg_err >&2"],
             "make": ["echo make_out", "echo make_err >&2", "exit 11"],
         }
     }
-    with base_test_invocator(
-        monkeypatch,
-        buildspec=buildspec,
-        args=["-o", "logs/{n}.out", "-e", "logs/{n}.err"],
-    ) as (skeleton, _, stderr):
+    with skel(buildspec) as skeleton, monkeypatch.context() as cwd:
+        cwd.chdir(skeleton)
+        src = skeleton / "source dir"
+        src.mkdir()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "zcbe",
+                "-o",
+                "logs/{n}.out",
+                "-e",
+                "logs/{n}.err",
+                "-C",
+                skeleton.as_posix(),
+                "pj",
+            ],
+        )
+        monkeypatch.setattr("sys.stdin", io.StringIO(""))
+        monkeypatch.setattr("sys.stdout", stdout)
+        monkeypatch.setattr("sys.stderr", stderr)
+        assert zcbe.start() == 1
         assert 'Command "exit 11" returned non-zero exit status 11.' in (
             stderr.getvalue()
         )
-        assert (skeleton / "logs/pj.out").read_text(encoding="utf-8") == (
+        assert Path.cwd().resolve() == skeleton.resolve()
+        assert (src / "logs/pj.out").read_text(encoding="utf-8") == (
             "cfg_out\nmake_out\n"
         )
-        assert (skeleton / "logs/pj.err").read_text(encoding="utf-8") == (
+        assert (src / "logs/pj.err").read_text(encoding="utf-8") == (
             "cfg_err\nmake_err\n"
         )
+
+
+def test_windows_uses_posix_sh_for_stage_commands(monkeypatch):
+    """On Windows, stage commands are invoked via `sh -c`."""
+    calls = []
+
+    class FakeProcess:
+        returncode = 0
+
+        async def wait(self):
+            return 0
+
+    async def fake_exec(*args, **kwargs):
+        calls.append((args, kwargs))
+        return FakeProcess()
+
+    buildspec = deepcopy(BS_BASE)
+    buildspec["projects"][0]["conf_toml"]["build"] = {
+        "stages": {"make": ['echo "$ZCHOST"']}
+    }
+    monkeypatch.setattr("zcbe.project.sys.platform", "win32")
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+    with skel(buildspec) as skeleton, monkeypatch.context() as cwd:
+        cwd.chdir(skeleton)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        monkeypatch.setattr(
+            "sys.argv", ["zcbe", "-s", "-C", skeleton.as_posix(), "pj"]
+        )
+        monkeypatch.setattr("sys.stdin", io.StringIO(""))
+        monkeypatch.setattr("sys.stdout", stdout)
+        monkeypatch.setattr("sys.stderr", stderr)
+        assert zcbe.start() == 0
+        assert stderr.getvalue() == ""
+        assert len(calls) == 1
+        assert calls[0][0] == ("sh", "-c", 'echo "$ZCHOST"')
 
 
 def test_invalid_build_configs_raise_project_toml_error(monkeypatch):
@@ -339,13 +452,21 @@ def test_invalid_build_configs_raise_project_toml_error(monkeypatch):
         "not-a-table",
         {"preset": "nonexistent"},
         {"preset": 123},
+        {"debug": "false"},
+        {"debug": 1},
         {"unknown_key": "value"},
         {"stages": {"invalid_stage": ["echo hi"]}},
         {"stages": {"make": "not-a-list"}},
         {"stages": {"make": [123]}},
+        {"stages": {"make": [""]}},
+        {"stages": {"make": ["   "]}},
         {"stages": "not-a-table"},
         {"stages": {"clean": ["rm -rf build"]}},
         {"preset": "buildsh", "stages": {"make": ["make"]}},
+        {
+            "preset": "cmake",
+            "stages": {"configure": [], "make": [], "install": []},
+        },
     ]
     for bad in bad_configs:
         buildspec = deepcopy(BS_BASE)
