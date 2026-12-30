@@ -30,7 +30,7 @@ import textwrap
 from typing import Any, NoReturn, Optional, Sequence, Union
 
 from .build import Build
-from .exceptions import eprint
+from .exceptions import BuildError, eprint
 from .warner import ZCBEWarner
 
 # All available types of warnings (gcc-like)
@@ -163,7 +163,11 @@ def start() -> int:
                         "(short for -o /dev/null)")
     parser.add_argument("-n", "--dry-run", "--just-print", "--recon",
                         action="store_true",
-                        help="Don't actually run any commands")
+                        help="Preview commands without running them or "
+                        "recording dependencies")
+    parser.add_argument("-d", "--debug", action="store_true",
+                        help="Keep build state on failure "
+                        "(skip automatic clean stage)")
     parser.add_argument("-u", "--show-unbuilt", action="store_true",
                         help="List unbuilt projects and exit")
     parser.add_argument("-y", "--yes", action="store_true",
@@ -186,6 +190,7 @@ async def invoke_builder(namespace: argparse.Namespace,
     # Create builder instance
     builder = Build(".", warner, if_rebuild=namespace.rebuild,
                     if_dryrun=namespace.dry_run,
+                    if_debug=namespace.debug,
                     build_toml_filename=namespace.file,
                     stdout=namespace.stdout_to,
                     stderr=namespace.stderr_to,
@@ -195,10 +200,14 @@ async def invoke_builder(namespace: argparse.Namespace,
                     override_prefix=namespace.prefix,
                     override_triplet=namespace.target_triplet)
     if hasattr(signal, "SIGUSR1"):
-        def print_bus(signum: int, stack: object) -> None:
+        def print_bus(_signum: int, _stack: object) -> None:
             print("In progress:", *builder.get_in_progress())
         signal.signal(signal.SIGUSR1, print_bus)
-    await builder.resolve_global_deps()
+    try:
+        await builder.resolve_global_deps()
+    except BuildError as err:
+        eprint(err)
+        return 1
     if namespace.show_unbuilt:
         return 2 if await builder.show_unbuilt() else 0
     if namespace.all:

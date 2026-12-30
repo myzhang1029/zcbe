@@ -58,6 +58,8 @@ class BuildSettings(TypedDict, total=False):
     rebuild: bool
     # Whether to dry run
     dryrun: bool
+    # Whether debug mode is enabled (skip automatic clean on failure)
+    debug: bool
     # Whether to assume yes for all questions
     assume_yes: bool
     # Stdout filenames
@@ -70,6 +72,8 @@ class BuildSettings(TypedDict, total=False):
     build_toml_path: Path
     # Path() to mapping.toml
     mapping_toml_path: Path
+    # Directory holding the per-project build locks
+    locks_path: Path
     # Name of this build
     build_name: str
     # Prefix
@@ -90,6 +94,7 @@ class Build:
         warner: ZCBE warner
         if_rebuild: whether to ignore recipe and force rebuild
         if_dryrun: whether to dry run
+        if_debug: whether to skip automatic clean stage on failure
         build_toml_filename: override build.toml's file name
         stdout: filename to redirect stdout into
         stderr: filename to redirect stderr into
@@ -108,6 +113,7 @@ class Build:
             *,
             if_rebuild: bool = False,
             if_dryrun: bool = False,
+            if_debug: bool = False,
             build_toml_filename: str = "build.toml",
             stdout: Optional[str] = None,
             stderr: Optional[str] = None,
@@ -122,6 +128,7 @@ class Build:
         self._settings: BuildSettings = {
             "rebuild": if_rebuild,
             "dryrun": if_dryrun,
+            "debug": if_debug,
             "stdout": stdout,
             "stderr": stderr,
             "build_dir": build_dir_path,
@@ -182,16 +189,17 @@ class Build:
 
     def _check_config(self) -> None:
         """Check provided configuration."""
-        # Make sure prefix exists and is a directory
-        self._settings["prefix"].mkdir(parents=True, exist_ok=True)
+        dryrun = self._settings["dryrun"]
+        if not dryrun:
+            self._settings["prefix"].mkdir(parents=True, exist_ok=True)
         # Initialize dependency and built recorder
         self._dep_manager = DepManager(
             self._settings["prefix"] / "zcbe.recipe",
-            assume_yes=self._settings["assume_yes"])
+            assume_yes=self._settings["assume_yes"], dryrun=dryrun)
         if not self._settings["mapping_toml_path"].exists():
             raise MappingTOMLError("mapping toml not found")
-        if not self._settings["locks_path"].exists():
-            self._settings["locks_path"].mkdir()
+        if not dryrun:
+            self._settings["locks_path"].mkdir(exist_ok=True)
 
     def _set_global_env(self) -> None:
         """Set global environment variables."""
@@ -237,7 +245,8 @@ class Build:
         Returns:
             List of project names.
         """
-        return [name for name, future in self._build_bus.items() if not future.done()]
+        return [name for name, future in self._build_bus.items()
+                if not future.done()]
 
     async def build_all(self) -> bool:
         """Build all projects in mapping toml."""

@@ -19,18 +19,25 @@
 import asyncio
 import contextlib
 import os
+import sys
 from pathlib import Path
-from typing import (TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional,
-                    TextIO)
+from typing import (TYPE_CHECKING, Any, Dict, List, Optional, TextIO,
+                    Union)
 
 import toml
 import filelock
 
 from .env import expandvars as expand
 from .exceptions import BuildError, MappingTOMLError, ProjectTOMLError
+from .stages import CLEAN_STAGE, parse_build_config
 
 if TYPE_CHECKING:
     from .build import Build  # pragma: no cover
+
+
+def _display_command(cmd: Union[str, Path]) -> str:
+    """Use the same command description for previews and failures."""
+    return f"sh -e {cmd.as_posix()}" if isinstance(cmd, Path) else cmd
 
 
 class Project:
@@ -119,26 +126,74 @@ class Project:
                 f"Expected key `package.{err}' not found") from err
         self._depdict = cdict["deps"] if "deps" in cdict else {}
         self._envdict = cdict["env"] if "env" in cdict else {}
+        self._build_config = parse_build_config(
+            cdict.get("build", {}),
+            conf_toml.parent / "build.sh",
+        )
 
-    async def _get_stdout(self) -> Optional[TextIO]:
-        """Get stdout after expanding {n} to self._proj_name."""
-        stdout = self._settings["stdout"]
-        if stdout is None:
+    def _open_log(
+            self,
+            stack: contextlib.ExitStack,
+            filename: Optional[str],
+    ) -> Optional[TextIO]:
+        """Open a log file relative to the project directory."""
+        if filename is None:
             return None
-        pth = Path(stdout.format(n=self._proj_name))
-        pth.parent.mkdir(exist_ok=True, parents=True)
+        if filename == os.devnull:
+            pth = Path(os.devnull)
+        else:
+            pth = self._proj_dir / filename.format(n=self._proj_name)
+            pth.parent.mkdir(exist_ok=True, parents=True)
         # pylint: disable=unspecified-encoding # Use platform-default
-        return pth.open("a")
+        return stack.enter_context(pth.open("a"))
 
-    async def _get_stderr(self) -> Optional[TextIO]:
-        """Get stderr after expanding {n} to self._proj_name."""
-        stderr = self._settings["stderr"]
-        if stderr is None:
-            return None
-        pth = Path(stderr.format(n=self._proj_name))
-        pth.parent.mkdir(exist_ok=True, parents=True)
-        # pylint: disable=unspecified-encoding # Use platform-default
-        return pth.open("a")
+    async def _run_command(
+            self,
+            cmd: Union[str, Path],
+            environ: Dict[str, str],
+            stdout: Optional[TextIO],
+            stderr: Optional[TextIO],
+    ) -> None:
+        """Run a script directly or a stage command in a POSIX shell."""
+        try:
+            if isinstance(cmd, str) and sys.platform != "win32":
+                process = await asyncio.create_subprocess_shell(
+                    cmd, stdout=stdout, stderr=stderr, env=environ,
+                    cwd=self._proj_dir,
+                )
+            else:
+                # Pass script paths as a single argument, even with spaces.
+                args = (("-e", cmd.as_posix()) if isinstance(cmd, Path)
+                        else ("-c", cmd))
+                process = await asyncio.create_subprocess_exec(
+                    "sh", *args, stdout=stdout, stderr=stderr, env=environ,
+                    cwd=self._proj_dir,
+                )
+        except (OSError, ValueError) as err:
+            raise BuildError(f"Could not launch build command: {err}") from err
+        returncode = await process.wait()
+        if returncode:
+            raise BuildError(
+                f'Command "{_display_command(cmd)}" returned non-zero '
+                f"exit status {returncode}."
+            )
+
+    async def _run_clean_stage(
+            self,
+            environ: Dict[str, str],
+            stdout: Optional[TextIO],
+            stderr: Optional[TextIO],
+    ) -> None:
+        """Stop on the first cleanup error without masking the build error."""
+        clean_cmds = self._build_config.stages.get(CLEAN_STAGE, [])
+        if not clean_cmds:
+            return
+        print(f"Running clean stage for project {self._proj_name}")
+        try:
+            for cmd in clean_cmds:
+                await self._run_command(cmd, environ, stdout, stderr)
+        except BuildError as err:
+            print(f"Clean failed for project {self._proj_name}: {err}")
 
     async def build(self) -> None:
         """Solve dependencies and build the project."""
@@ -154,42 +209,39 @@ class Project:
                 await self._dep_manager.check("req", self._proj_name):
             print(f"Requirement already satisfied: {self._proj_name}")
             return
+        if self._settings["dryrun"]:
+            for _, cmd in self._build_config.commands():
+                print(f"[{self._proj_name}] (dry-run) {_display_command(cmd)}")
+            return
         # Make sure no two build processes run in the same project
         # and limit concurrent jobs
         async with self._builder.job_semaphore:
-            # Check again in case someone finished it while we were waiting
-            # for the semaphore
-            if not self._settings["rebuild"] and \
-                    await self._dep_manager.check("req", self._proj_name):
-                print(f"Requirement already satisfied: {self._proj_name}")
-                return
             # Do not hold the lock while waiting for the semaphore
             async with self._lock:
-                print(f"Entering project {self._proj_name}")
-                # START #3 TODO
-                buildsh = self.locate_conf_toml().parent / "build.sh"
-                shpath = buildsh.as_posix()
-                os.chdir(self._proj_dir)
-                process = await asyncio.create_subprocess_exec(
-                    "sh" if not self._settings["dryrun"] else "true",
-                    "-e",
-                    shpath,
-                    stdout=await self._get_stdout(),
-                    stderr=await self._get_stderr(),
-                    env=environ,
-                )
-                # END #3 TODO
-                await process.wait()
-                print(f"Leaving project {self._proj_name} with status "
-                      f"{process.returncode}")
-        if not self._settings["dryrun"]:
-            # write recipe
-            self._dep_manager.add("req", self._proj_name, succeeded=bool(process.returncode == 0))
-        if process.returncode:
-            # Build failed
-            # Lock is still released as no one is writing to that directory
-            message = (
-                f'Command "sh -e {shpath}" returned non-zero exit status'
-                f" {process.returncode}."
-            )
-            raise BuildError(message)
+                # Another process can finish while we wait for either lock.
+                if not self._settings["rebuild"] and \
+                        await self._dep_manager.check("req", self._proj_name):
+                    print(f"Requirement already satisfied: {self._proj_name}")
+                    return
+                await self._build_locked(environ)
+
+    async def _build_locked(self, environ: Dict[str, str]) -> None:
+        """Run stages, cleanup and recipe updates under the project lock."""
+        print(f"Entering project {self._proj_name}")
+        config = self._build_config
+        debug = self._settings["debug"] or config.debug
+        with contextlib.ExitStack() as stack:
+            stdout = self._open_log(stack, self._settings["stdout"])
+            stderr = self._open_log(stack, self._settings["stderr"])
+            for stage, cmd in config.commands():
+                try:
+                    await self._run_command(cmd, environ, stdout, stderr)
+                except BuildError:
+                    if not debug and (stage != "configure" or
+                                      config.clean_on_configure_failure):
+                        await self._run_clean_stage(environ, stdout, stderr)
+                    self._dep_manager.add("req", self._proj_name,
+                                          succeeded=False)
+                    raise
+        self._dep_manager.add("req", self._proj_name)
+        print(f"Leaving project {self._proj_name} with status 0")
