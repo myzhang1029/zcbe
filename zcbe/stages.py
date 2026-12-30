@@ -17,7 +17,8 @@
 """Build script presets and stage configuration for ZCBE."""
 
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
+from typing import (Any, Dict, Iterator, List, Mapping, NamedTuple, Optional,
+                    Tuple, Union)
 
 from .exceptions import ProjectTOMLError
 
@@ -39,7 +40,7 @@ PRESETS: Mapping[str, Mapping[str, Tuple[str, ...]]] = {
         ),
         "make": ("cmake --build build",),
         "install": ("cmake --install build",),
-        "clean": ("cmake -E rm -rf build",),
+        "clean": ("cmake --build build --target clean",),
     },
 }
 
@@ -50,6 +51,16 @@ class BuildConfig(NamedTuple):
     stages: Dict[str, List[str]]
     build_sh: Optional[Path] = None
     debug: bool = False
+    clean_on_configure_failure: bool = True
+
+    def commands(self) -> Iterator[Tuple[str, Union[str, Path]]]:
+        """Yield commands in order, preserving script paths as paths."""
+        if self.build_sh is not None:
+            yield "buildsh", self.build_sh
+            return
+        for stage in BUILD_STAGE_ORDER:
+            for command in self.stages.get(stage, []):
+                yield stage, command
 
 
 def _validate_stages(raw_stages: Any) -> Dict[str, List[str]]:
@@ -111,7 +122,13 @@ def _resolve_preset(
     }
     resolved.update(custom_stages)
     _ensure_has_build_commands(resolved)
-    return BuildConfig(stages=resolved, debug=debug)
+    # A failed CMake configure may leave another project's cache in build/.
+    return BuildConfig(
+        stages=resolved, debug=debug,
+        clean_on_configure_failure=(
+            preset != "cmake" or CLEAN_STAGE in custom_stages
+        ),
+    )
 
 
 def parse_build_config(

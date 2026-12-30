@@ -189,16 +189,17 @@ class Build:
 
     def _check_config(self) -> None:
         """Check provided configuration."""
-        # Make sure prefix exists and is a directory
-        self._settings["prefix"].mkdir(parents=True, exist_ok=True)
+        dryrun = self._settings["dryrun"]
+        if not dryrun:
+            self._settings["prefix"].mkdir(parents=True, exist_ok=True)
         # Initialize dependency and built recorder
         self._dep_manager = DepManager(
             self._settings["prefix"] / "zcbe.recipe",
-            assume_yes=self._settings["assume_yes"])
+            assume_yes=self._settings["assume_yes"], dryrun=dryrun)
         if not self._settings["mapping_toml_path"].exists():
             raise MappingTOMLError("mapping toml not found")
-        if not self._settings["locks_path"].exists():
-            self._settings["locks_path"].mkdir()
+        if not dryrun:
+            self._settings["locks_path"].mkdir(exist_ok=True)
 
     def _set_global_env(self) -> None:
         """Set global environment variables."""
@@ -244,7 +245,8 @@ class Build:
         Returns:
             List of project names.
         """
-        return [name for name, future in self._build_bus.items() if not future.done()]
+        return [name for name, future in self._build_bus.items()
+                if not future.done()]
 
     async def build_all(self) -> bool:
         """Build all projects in mapping toml."""
