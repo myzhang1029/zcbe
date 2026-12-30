@@ -162,7 +162,7 @@ Tables:
   - `build`: List of build-time dependencies. Optional.
   - `req`: List of dependencies on other projects. Optional.
 - `build`: optional. Configures how the project is built. If omitted,
-  `build.sh` is executed (equivalent to `preset = "buildsh"`).  
+  `build.sh` is executed (equivalent to `preset = "buildsh"`).
   Keys:
   - `preset`: Name of a built-in build preset (`"buildsh"`, `"autoconf"`, or
     `"cmake"`). Optional.
@@ -190,7 +190,10 @@ preset = "cmake"
 - `buildsh`: runs `sh -e build.sh` next to `conf.toml` (default).
 - `cmake`: configures in `build/` with `-DCMAKE_INSTALL_PREFIX="$ZCPREF"`,
   builds with `cmake --build build`, installs with `cmake --install build`,
-  and cleans with `cmake -E rm -rf build`.
+  and runs `cmake --build build --target clean` on build or install failure.
+  If configuration fails, the preset skips this target because the existing
+  build tree may belong to a different project. An explicit `clean` override
+  still runs on configuration failure unless debug mode is enabled.
 - `autoconf`: runs `./configure --host="$ZCHOST" --prefix="$ZCPREF"`,
   `make`, `make install`, and cleans with `make distclean`.
 

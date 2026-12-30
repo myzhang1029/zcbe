@@ -1,5 +1,7 @@
 """Tests for build presets and stages (issue #3)."""
 
+import asyncio
+import contextlib
 import io
 import json
 import os
@@ -10,6 +12,8 @@ from pathlib import Path
 import pytest
 
 import zcbe
+from zcbe.build import Build
+from zcbe.warner import ZCBEWarner
 
 from .test_zcbe import BS_BASE, base_test_invocator, skel
 
@@ -137,6 +141,37 @@ def test_clean_failure_preserves_original_build_error(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("fail_clean", [False, True])
+def test_shell_launch_failure(monkeypatch, fail_clean):
+    """A launch error must not bypass cleanup or mask the build error."""
+    buildspec = deepcopy(BS_BASE)
+    buildspec["projects"][0]["conf_toml"]["build"] = {
+        "stages": {
+            "make": ["exit 17", "echo unexpected > later"],
+            "clean": ["echo cleaned > clean", "echo done > last"],
+        }
+    }
+    launch = (asyncio.create_subprocess_exec if os.name == "nt"
+              else asyncio.create_subprocess_shell)
+    failing_cmd = "echo cleaned > clean" if fail_clean else "exit 17"
+
+    async def fail_launch(*args, **kwargs):
+        if args[-1] == failing_cmd:
+            raise OSError("cannot start shell")
+        return await launch(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, launch.__name__, fail_launch)
+    with base_test_invocator(monkeypatch, buildspec=buildspec) as (
+            skeleton, stdout, stderr):
+        assert "cannot start shell" in stdout.getvalue() + stderr.getvalue()
+        if fail_clean:
+            assert "exit status 17" in stderr.getvalue()
+        assert not (skeleton / "later").exists()
+        assert (skeleton / "last").exists() == (not fail_clean)
+        recipe = json.loads((skeleton / "prefix/zcbe.recipe").read_text())
+        assert recipe["req"]["pj"] is False
+
+
 def test_explicit_buildsh_preset_and_clean(monkeypatch):
     """Explicit preset='buildsh' executes build.sh and supports clean."""
     buildspec = deepcopy(BS_BASE)
@@ -235,9 +270,8 @@ def test_cmake_preset_success_and_clean_on_failure(monkeypatch):
                 "#!/bin/sh\n"
                 "echo \"cmake ($#) $*\" >> \"$ZCTOP/cmake.log\"\n"
                 "if [ \"$1\" = \"-S\" ]; then mkdir -p build; fi\n"
-                "if [ \"$1\" = \"-E\" ] && [ \"$2\" = \"rm\" ]; "
-                "then rm -rf \"$4\"; fi\n"
-                "if [ \"$FAIL_BUILD\" = \"1\" ] && [ \"$1\" = \"--build\" ]; "
+                "if [ \"$FAIL_BUILD\" = \"1\" ] && [ \"$1\" = \"--build\" ] "
+                "&& [ \"$#\" = 2 ]; "
                 "then exit 2; fi\n"
             ),
         )
@@ -264,7 +298,7 @@ def test_cmake_preset_success_and_clean_on_failure(monkeypatch):
         )
         assert (skeleton / "build").is_dir()
 
-        # Now fail during --build and verify clean stage removes build/
+        # A failed build should only clean generated targets.
         monkeypatch.setenv("FAIL_BUILD", "1")
         stderr2 = io.StringIO()
         monkeypatch.setattr(
@@ -273,10 +307,27 @@ def test_cmake_preset_success_and_clean_on_failure(monkeypatch):
         monkeypatch.setattr("sys.stderr", stderr2)
         assert zcbe.start() == 1
         assert "cmake --build build" in stderr2.getvalue()
-        assert not (skeleton / "build").exists()
-        assert "cmake (4) -E rm -rf build" in (
+        assert (skeleton / "build").is_dir()
+        assert "cmake (4) --build build --target clean" in (
             skeleton / "cmake.log"
         ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("custom_clean", [False, True])
+def test_cmake_failed_configure(monkeypatch, custom_clean):
+    """The cached build tree may belong to a different CMake project."""
+    buildspec = deepcopy(BS_BASE)
+    stages = {"configure": ["exit 12"]}
+    if custom_clean:
+        stages["clean"] = ["echo cleaned > custom.log"]
+    buildspec["projects"][0]["conf_toml"]["build"] = {
+        "preset": "cmake", "stages": stages,
+    }
+    with base_test_invocator(monkeypatch, buildspec=buildspec) as (
+            skeleton, stdout, stderr):
+        assert "exit status 12" in stderr.getvalue()
+        assert ("Running clean stage" in stdout.getvalue()) == custom_clean
+        assert (skeleton / "custom.log").exists() == custom_clean
 
 
 def test_preset_with_stage_override(monkeypatch):
@@ -326,6 +377,32 @@ def test_stages_env_shell_and_dryrun(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_recheck_recipe_after_lock(monkeypatch, rebuild):
+    """Another builder can finish while this one waits for the lock."""
+    buildspec = deepcopy(BS_BASE)
+    buildspec["projects"][0]["conf_toml"]["build"] = {
+        "stages": {"make": ["echo ran > runs"]}
+    }
+
+    async def run():
+        builder = Build(".", ZCBEWarner(), if_rebuild=rebuild)
+        project = builder.get_proj("pj")
+
+        @contextlib.asynccontextmanager
+        async def lock():
+            builder.get_dep_manager().add("req", "pj")
+            yield
+
+        monkeypatch.setattr(project, "_lock", lock())
+        await project.build()
+
+    with skel(buildspec) as skeleton, monkeypatch.context() as cwd:
+        cwd.chdir(skeleton)
+        asyncio.run(run())
+        assert (skeleton / "runs").exists() is rebuild
+
+
 def test_concurrent_stages_isolated_cwd(monkeypatch):
     """Concurrent builds with -j 2 execute in each project's own directory."""
     buildspec = deepcopy(BS_BASE)
@@ -333,10 +410,10 @@ def test_concurrent_stages_isolated_cwd(monkeypatch):
     buildspec["projects"][0]["conf_toml"]["deps"]["req"] = []
     buildspec["projects"][1]["conf_toml"]["deps"]["req"] = []
     buildspec["projects"][0]["conf_toml"]["build"] = {
-        "stages": {"make": ["pwd > here.txt"]}
+        "stages": {"make": ["echo pj > here.txt"]}
     }
     buildspec["projects"][1]["conf_toml"]["build"] = {
-        "stages": {"make": ["pwd > here.txt"]}
+        "stages": {"make": ["echo pj2 > here.txt"]}
     }
     with skel(buildspec) as skeleton, monkeypatch.context() as cwd:
         cwd.chdir(skeleton)
@@ -355,12 +432,9 @@ def test_concurrent_stages_isolated_cwd(monkeypatch):
         assert zcbe.start() == 0
         assert stderr.getvalue() == ""
         assert Path.cwd().resolve() == skeleton.resolve()
-        assert Path(
-            (skeleton / "dir_a/here.txt").read_text(encoding="utf-8").strip()
-        ).resolve() == (skeleton / "dir_a").resolve()
-        assert Path(
-            (skeleton / "dir_b/here.txt").read_text(encoding="utf-8").strip()
-        ).resolve() == (skeleton / "dir_b").resolve()
+        # Git Bash's pwd can use /tmp or /c instead of Windows paths.
+        assert (skeleton / "dir_a/here.txt").read_text().strip() == "pj"
+        assert (skeleton / "dir_b/here.txt").read_text().strip() == "pj2"
 
 
 def test_relative_logs_in_mapped_subdir_and_no_clean(monkeypatch):
